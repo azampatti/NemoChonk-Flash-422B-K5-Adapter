@@ -1,0 +1,876 @@
+diff --git a/include/nc_config.h b/include/nc_config.h
+index 509d5ad..f1543a0 100644
+--- a/include/nc_config.h
++++ b/include/nc_config.h
+@@ -60,10 +60,12 @@ struct ModelConfig {
+     // Latent Shortcut MoE ('E', 28 layers + 1 MTP layer)
+     int moe_num_experts         = 512;
+     int moe_top_k               = 10;
++    int moe_top_k_trunk         = 10;      // Optional NC_TRUNK_TOP_K override (MTP stays at moe_top_k)
+     int moe_latent_dim          = 768;
+     int moe_expert_hidden_dim   = 4096;
+     int moe_shared_hidden_dim   = 4096;
+     float moe_routed_scale      = 3.16f;
++    float moe_routed_scale_trunk = 3.16f;  // Optional NC_ROUTED_SCALE override (MTP stays at moe_routed_scale)
+     bool moe_shortcut_pos1      = true;
+     bool moe_router_bias_logit  = false;   // false="score" (Nano), true="logit" (Flash)
+ 
+@@ -212,6 +214,7 @@ struct RuntimeConfig {
+     int tp_rank                    = 0;
+     std::string tp_master          = "127.0.0.1";
+     int tp_master_port             = 29591;
++    std::string adapter_path;      // Optional BF16 K=5 MoE adapter .safetensors (--adapter / NC_ADAPTER_PATH)
+ 
+     // Flash-422B TP=4 bare-metal optimizations (auto-enabled ONLY for FLASH_422B + TP>1; Nano stays untouched)
+     bool enable_rdma_mesh          = true;  // Direct ConnectX-7 ibverbs full-mesh AllReduce (NC_RDMA_MESH)
+diff --git a/include/nc_engine.h b/include/nc_engine.h
+index 9e97fc5..3c44194 100644
+--- a/include/nc_engine.h
++++ b/include/nc_engine.h
+@@ -326,6 +326,28 @@ private:
+         bool defer_allreduce = false,
+         cudaStream_t stream = nullptr);
+ 
++    void run_moe_adapter_down_accum(
++        const MoeLayerWeights& moe,
++        const __nv_bfloat16* shortcut_normed,
++        int T,
++        __nv_bfloat16* dst_lat,
++        bool sharded,
++        cudaStream_t stream);
++
++    void run_moe_adapter_up_accum(
++        const MoeLayerWeights& moe,
++        int T,
++        __nv_bfloat16* dst_out,
++        bool sharded,
++        cudaStream_t stream);
++
++    void run_moe_adapter_shared_accum(
++        const MoeLayerWeights& moe,
++        const __nv_bfloat16* ffn_normed,
++        int T,
++        __nv_bfloat16* dst_out,
++        cudaStream_t stream);
++
+     // Unified LM head helper: runs local full-vocab on Nano/TP=1, or 4-rank TP-sharded LM head
+     // + Direct-RDMA Row AllGather (4x bandwidth, -1.67 GiB rank 0 VRAM, 100% bit-exact logits!) on Flash TP>1.
+     void run_lm_head_logits(
+@@ -576,6 +598,8 @@ private:
+         float* moe_gather_wt         = nullptr; // [max_batch * 10]
+         __nv_bfloat16* ffn_inter     = nullptr; // [ffn_inter_rows, max_ffn_d]
+         int ffn_inter_rows           = 0;
++        __nv_bfloat16* adapter_moe_inter = nullptr; // [max_batch, 256] BF16 (disjoint from shared stream)
++        __nv_bfloat16* adapter_sh_inter  = nullptr; // [max_batch, 512] BF16 (disjoint from moe stream)
+ 
+         // Dequant tile workspace for cuBLAS prefill GEMM (128 MiB -> fits wqkv_gate [18432,3072] in 1 tile!)
+         __nv_bfloat16* w_dequant     = nullptr;
+diff --git a/include/nc_kernels.cuh b/include/nc_kernels.cuh
+index 0028a0c..19f9b80 100644
+--- a/include/nc_kernels.cuh
++++ b/include/nc_kernels.cuh
+@@ -97,6 +97,12 @@ void launch_clamped_relu2(
+     float clamp_scale,
+     cudaStream_t stream);
+ 
++void launch_silu(
++    const __nv_bfloat16* x,
++    __nv_bfloat16* out,
++    int64_t numel,
++    cudaStream_t stream);
++
+ // Round 3 Bet 1B Producer Fusion:
+ // Fused ClampedReLU2 -> exact BF16 round -> E4M3 + 128x4 cuBLASLt UE8M0 scales (zero-fills padded rows!)
+ void launch_clamped_relu2_to_mxfp8_lt(
+diff --git a/include/nc_types.h b/include/nc_types.h
+index 633ca85..1ca4351 100644
+--- a/include/nc_types.h
++++ b/include/nc_types.h
+@@ -133,6 +133,7 @@ struct MoeRoutedWeights {
+     float*    fitq_w2_srow     = nullptr; // [E, L] (pre-multiplied by unit)
+     uint32_t* fitq_w2_sign_in  = nullptr; // [E, H_local/32] (per-expert!)
+     uint32_t* fitq_w2_sign_out = nullptr; // [E, L/32]
++    int       top_k            = 10;      // Effective routing top_k for this layer (trunk vs MTP)
+ };
+ 
+ // Wide residual connection parameters (num_streams = 3)
+@@ -170,8 +171,25 @@ struct SparseMqaLayerWeights {
+     __nv_bfloat16* idx_k_norm_b = nullptr; // [128] LayerNorm bias
+ };
+ 
++// Optional Plug-In BF16 K=5 MoE Adapter (36 trunk MoE layers, never applied to MTP)
++struct MoeAdapterWeights {
++    bool enabled   = false;
++    bool use_silu  = false;
++    int r_se_local = 0;
++    int r_lat      = 0;
++    LinearWeight se_w1_local;  // [r_se/tp, D] BF16 (row-sharded)
++    LinearWeight se_w2_local;  // [D, r_se/tp] BF16 (col-sharded; reduces with shared_out AR)
++    LinearWeight down_A;       // [r_lat, D] BF16 (replicated)
++    LinearWeight down_B;       // [L, r_lat] BF16 (replicated)
++    LinearWeight down_B_local; // [L/tp, r_lat] BF16 (zero-copy row slice into down_B)
++    LinearWeight up_A;         // [r_lat, L] BF16 (replicated)
++    LinearWeight up_B;         // [D, r_lat] BF16 (replicated)
++    LinearWeight up_B_local;   // [D/tp, r_lat] BF16 (zero-copy row slice into up_B)
++};
++
+ // Per-layer Latent Shortcut MoE weights (28 main layers + 1 MTP layer)
+ struct MoeLayerWeights {
++    bool is_mtp                        = false;   // true for MTP draft layer (keeps original top_k / routed_scale)
+     __nv_bfloat16* shortcut_read_logit = nullptr; // [3] (main layers only; nullptr for MTP)
+     __nv_bfloat16* shortcut_norm       = nullptr; // [3072]
+     __nv_bfloat16* gate_weight         = nullptr; // [512, 3072] BF16 (compute in FP32)
+@@ -184,6 +202,7 @@ struct MoeLayerWeights {
+     LinearWeight shared_w2;                       // [3072, 4096]
+     LinearWeight shared_w1_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [7168, 5632] permanent Option-C INT8 shadow
+     LinearWeight shared_w2_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [5632, 7168] permanent Option-C INT8 shadow
++    MoeAdapterWeights adapter;                    // Optional BF16 K=5 healing adapter (kept last for aggregate init)
+ };
+ 
+ // Per-layer Dense FFN weights (4 layers)
+diff --git a/scripts/tp4_cluster.sh b/scripts/tp4_cluster.sh
+index 0d8dc8a..ecd991f 100755
+--- a/scripts/tp4_cluster.sh
++++ b/scripts/tp4_cluster.sh
+@@ -581,6 +581,7 @@ tp4_sync_engine_bin() {
+ 
+ # --- Per-rank container environment and mounts ------------------------------------------------------------------------
+ NC_FORWARD_ENV_VARS=(
++  NC_TRUNK_TOP_K NC_ROUTED_SCALE NC_ADAPTER_PATH
+   NC_FITQ2_MOE_M64 NC_FITQ2_MOE_M64_L2MODE NC_FITQ2_MOE_M64_W1_LDSM NC_FITQ2_MOE_M64_W2_LDSM NC_FITQ2_WIDE_VEC4 NC_FITQ2_AR_V2 NC_FITQ2_OVERLAP_RED_SH NC_FITQ2_DECODE_M32 NC_FITQ2_SEQ_PREFILL NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_TP2_VISION_RANK1 NC_FITQ2_WIDE_LAZY NC_FITQ2_WIDE_A8_MIXER NC_FITQ2_WIDE_A8_TILE NC_FITQ2_FUSE_AR_A8 NC_FITQ2_FUSE_MOE_F32 NC_FLASH_SPLIT_COND_TRUNK NC_FITQ2_PIPE_SUB3 NC_PF_CTAS NC_PF_KB NC_PF_TAB NC_GPU_TS NC_TP_SPIN NC_RDMA_CMD NC_PREFILL_BALANCED NC_P7A_STRIPE_V2 NC_RDMA_HOP_TS NC_FITQ2_OPTC_256X128 NC_FITQ2_256X128_TAIL NC_FITQ2_OPTC_MIN_T NC_FITQ2_MCHUNK_FIX NC_P7A_STAGE23_V2 NC_P7A_HOIST_WQ_EXP NC_P7A_SPLIT_S2 NC_FITQ2_A8_GDP_AG NC_FITQ2_OWNER_FFN NC_FITQ2_OWNER_FFN_SHADOW NC_FITQ2_QP_SMQA NC_FITQ2_QP_SMQA_MIN_T NC_FITQ2_QP_SMQA_WEIGHTS NC_SMQA_H32_FP8 NC_SMQA_H32_A2 NC_GDP_PREP_V2_OPT NC_MTP_CACHE_ROW_PAR NC_RDMA_MOE_UNPACK_FLAT NC_RDMA_MOE_UNPACK_FLAT_MIN_T NC_FITQ2_GDP_OWNER_WO NC_FITQ2_GDP_OWNER_WO_WEIGHTS NC_FITQ2_S3_TRAIN_MACROS NC_FITQ2_S3_HOIST_SC NC_FITQ2_MOE_W1_MAGIC NC_FITQ2_CURSOR_SEQ NC_FITQ2_SPLIT_AR1 NC_FITQ2_SPLIT_AR1_MIN_T NC_FITQ2_SPLIT_AR1_MAX_T NC_FITQ2_GRAPH_NODE_PRIO NC_FITQ2_GRAPH_PRIO_MIN_T NC_FITQ2_GRAPH_PRIO_MAX_T NC_FITQ2_MOE_OG10 NC_FITQ2_OVERLAP_ROUTED_UP NC_DUMP_MTP_H NC_DUMP_MTP_H_MAX
+   NC_USE_PCA_DRAFT NC_PCA_K NC_PCA_MAX_B NC_USE_BLOCK_VERIFY NC_STOCHASTIC_COPY NC_STOCH_COPY_MIN_LEN NC_STOCH_COPY_CONC_MIN_LEN
+   NC_MTP_CACHE_ONLY NC_USE_BATCHED_SMQA NC_DRAFT_TEMP_SCALE NC_DRAFT_MIN_P
+diff --git a/src/engine.cu b/src/engine.cu
+index 1d4e056..3258045 100644
+--- a/src/engine.cu
++++ b/src/engine.cu
+@@ -463,7 +463,11 @@ void NemoChonkEngine::allocate_scratchpads() {
+         const size_t gdp_db_full = static_cast<size_t>(cfg.gdp_n_v_heads) * static_cast<size_t>(1 + cfg.gdp_num_householder);
+         scratch_.gdp_dec_beta_owned     = static_cast<__nv_bfloat16*>(alloc(max_owned * gdp_db_full * 2));
+     }
+-    const bool tp2_wide_cap = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc && (D <= 6144) && ((D & 127) == 0);
++    bool any_moe_adapter = false;
++    for (const auto& b : weights_.blocks) {
++        if (b.moe.adapter.enabled) { any_moe_adapter = true; break; }
++    }
++    const bool tp2_wide_cap = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc && (D <= 6144) && ((D & 127) == 0) && !any_moe_adapter;
+     // p2b_base_ok requires T >= 1024 on TP=2 (2 * 512 rows/pair); T in [513, 1023] falls back to scratch_.normed_ffn!
+     // Allocate 1024 rows (11.0 MiB, +5.5 MiB vs 512) — fits all T < 1024 safely with zero overflow.
+     const int tp2_normed_ffn_rows = tp2_wide_cap ? std::min(B, 1024) : B;
+@@ -580,6 +584,8 @@ void NemoChonkEngine::allocate_scratchpads() {
+     scratch_.moe_accum_f32     = static_cast<float*>(alloc(static_cast<size_t>(moe_acc_rows) * moe_L * sizeof(float)));
+     scratch_.moe_latent_o      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
+     scratch_.moe_latent_n      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
++    scratch_.adapter_moe_inter = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * 256 * 2));
++    scratch_.adapter_sh_inter  = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * 512 * 2));
+     scratch_.moe_x_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_xg_bytes));
+     // Round 24 Bet 3: Planar Pre-WHT 10-bit o_grouped uses 1984 B/slot at L=1536 (-106.25 MiB/rank at B=10240)!
+     const size_t og10_slot_bytes = (static_cast<size_t>(moe_L >> 7) * 164ULL + 31ULL) & ~31ULL;
+@@ -2270,16 +2276,19 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
+     gate_w.K     = weights_.cfg.dim;
+     gate_w.mode  = WeightQuantMode::BF16;
+ 
++    const int eff_top_k = moe.is_mtp ? weights_.cfg.moe_top_k : weights_.cfg.moe_top_k_trunk;
++    const float eff_scale = moe.is_mtp ? weights_.cfg.moe_routed_scale : weights_.cfg.moe_routed_scale_trunk;
+     launch_linear_f32_out(shortcut_normed, gate_w, scratch_.moe_router_logits, T, stream);
+     launch_sigmoid_bias_topk(
+         scratch_.moe_router_logits, moe.router_biases,
+         scratch_.moe_topk_ids, scratch_.moe_topk_weights,
+-        T, weights_.cfg.moe_num_experts, weights_.cfg.moe_top_k,
+-        weights_.cfg.moe_routed_scale, stream,
++        T, weights_.cfg.moe_num_experts, eff_top_k,
++        eff_scale, stream,
+         weights_.cfg.moe_router_bias_logit);
+ 
+     launch_linear(lt_handle_, shortcut_normed, moe.routed_down_proj, scratch_.moe_latent_in,
+                   scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
++    run_moe_adapter_down_accum(moe, shortcut_normed, T, scratch_.moe_latent_in, /*sharded=*/false, stream);
+ 
+     launch_moe_mxfp4_latent(
+         scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
+@@ -2364,6 +2373,7 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_post(
+         }
+     }
+ 
++    run_moe_adapter_down_accum(moe, shortcut_normed, T, scratch_.moe_latent_in, /*sharded=*/true, stream);
+     launch_rdma_post_moe_proj(tp_.rdma_dev(), scratch_.moe_latent_in, scratch_.moe_router_logits,
+                               T, L_local, E_local, stream);
+ }
+@@ -2395,11 +2405,13 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_finish(
+     if (after_unpack_ev != nullptr) {
+         NC_CUDA_CHECK(cudaEventRecord(after_unpack_ev, stream));
+     }
++    const int eff_top_k = moe.is_mtp ? weights_.cfg.moe_top_k : weights_.cfg.moe_top_k_trunk;
++    const float eff_scale = moe.is_mtp ? weights_.cfg.moe_routed_scale : weights_.cfg.moe_routed_scale_trunk;
+     launch_sigmoid_bias_topk(
+         scratch_.moe_router_logits, moe.router_biases,
+         scratch_.moe_topk_ids, scratch_.moe_topk_weights,
+-        T, weights_.cfg.moe_num_experts, weights_.cfg.moe_top_k,
+-        weights_.cfg.moe_routed_scale, stream,
++        T, weights_.cfg.moe_num_experts, eff_top_k,
++        eff_scale, stream,
+         weights_.cfg.moe_router_bias_logit);
+     launch_moe_mxfp4_latent(
+         scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
+@@ -2420,12 +2432,13 @@ void NemoChonkEngine::run_routed_moe_post_ar(
+                                    moe.routed_up_proj, out, T, stream,
+                                    (T > 16) ? static_cast<void*>(scratch_.w_dequant) : nullptr,
+                                    (T > 16) ? scratch_.w_dequant_bytes : 0);
+-        return;
++    } else {
++        launch_rmsnorm(scratch_.moe_latent_o, moe.routed_norm, scratch_.moe_latent_n,
++                       T, weights_.cfg.moe_latent_dim, weights_.cfg.norm_eps, stream);
++        launch_linear(lt_handle_, scratch_.moe_latent_n, moe.routed_up_proj, out,
++                      scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
+     }
+-    launch_rmsnorm(scratch_.moe_latent_o, moe.routed_norm, scratch_.moe_latent_n,
+-                   T, weights_.cfg.moe_latent_dim, weights_.cfg.norm_eps, stream);
+-    launch_linear(lt_handle_, scratch_.moe_latent_n, moe.routed_up_proj, out,
+-                  scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
++    run_moe_adapter_up_accum(moe, T, out, /*sharded=*/false, stream);
+ }
+ 
+ void NemoChonkEngine::run_routed_moe_post_ar_sharded(
+@@ -2453,6 +2466,64 @@ void NemoChonkEngine::run_routed_moe_post_ar_sharded(
+         launch_linear(lt_handle_, scratch_.moe_latent_n, up_w, out_local,
+                       scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
+     }
++    run_moe_adapter_up_accum(moe, T, out_local, /*sharded=*/true, stream);
++}
++
++void NemoChonkEngine::run_moe_adapter_down_accum(
++    const MoeLayerWeights& moe,
++    const __nv_bfloat16* shortcut_normed,
++    int T,
++    __nv_bfloat16* dst_lat,
++    bool sharded,
++    cudaStream_t stream)
++{
++    if (!moe.adapter.enabled) return;
++    launch_linear(lt_handle_, shortcut_normed, moe.adapter.down_A, scratch_.adapter_moe_inter,
++                  nullptr, 0, T, /*accumulate_y=*/false, stream);
++    launch_linear(lt_handle_, scratch_.adapter_moe_inter,
++                  sharded ? moe.adapter.down_B_local : moe.adapter.down_B, dst_lat,
++                  nullptr, 0, T, /*accumulate_y=*/true, stream);
++}
++
++void NemoChonkEngine::run_moe_adapter_up_accum(
++    const MoeLayerWeights& moe,
++    int T,
++    __nv_bfloat16* dst_out,
++    bool sharded,
++    cudaStream_t stream)
++{
++    if (!moe.adapter.enabled) return;
++    if (moe.routed_up_proj.mode == WeightQuantMode::FITQ2) {
++        launch_rmsnorm(scratch_.moe_latent_o, moe.routed_norm, scratch_.moe_latent_n,
++                       T, weights_.cfg.moe_latent_dim, weights_.cfg.norm_eps, stream);
++    }
++    launch_linear(lt_handle_, scratch_.moe_latent_n, moe.adapter.up_A, scratch_.adapter_moe_inter,
++                  nullptr, 0, T, /*accumulate_y=*/false, stream);
++    launch_linear(lt_handle_, scratch_.adapter_moe_inter,
++                  sharded ? moe.adapter.up_B_local : moe.adapter.up_B, dst_out,
++                  nullptr, 0, T, /*accumulate_y=*/true, stream);
++}
++
++void NemoChonkEngine::run_moe_adapter_shared_accum(
++    const MoeLayerWeights& moe,
++    const __nv_bfloat16* ffn_normed,
++    int T,
++    __nv_bfloat16* dst_out,
++    cudaStream_t stream)
++{
++    if (!moe.adapter.enabled) return;
++    launch_linear(lt_handle_, ffn_normed, moe.adapter.se_w1_local, scratch_.adapter_sh_inter,
++                  nullptr, 0, T, /*accumulate_y=*/false, stream);
++    if (moe.adapter.use_silu) {
++        launch_silu(scratch_.adapter_sh_inter, scratch_.adapter_sh_inter,
++                    static_cast<int64_t>(T) * moe.adapter.r_se_local, stream);
++    } else {
++        launch_clamped_relu2(scratch_.adapter_sh_inter, scratch_.adapter_sh_inter,
++                             static_cast<int64_t>(T) * moe.adapter.r_se_local,
++                             weights_.cfg.clamp_scale, stream);
++    }
++    launch_linear(lt_handle_, scratch_.adapter_sh_inter, moe.adapter.se_w2_local, dst_out,
++                  nullptr, 0, T, /*accumulate_y=*/true, stream);
+ }
+ 
+ void NemoChonkEngine::run_routed_moe(
+@@ -2519,6 +2590,7 @@ void NemoChonkEngine::run_shared_expert(
+                                      out, T, false, st);
+         }
+     }
++    run_moe_adapter_shared_accum(moe, ffn_normed, T, out, st);
+     if (tp_.active() && !defer_allreduce) {
+         tp_.allreduce_bf16_inplace(out, static_cast<size_t>(T) * weights_.cfg.dim, st);
+     }
+@@ -2852,7 +2924,12 @@ void NemoChonkEngine::forward_trunk_range(
+         (static_cast<size_t>(T) * cfg.dim * sizeof(__nv_bfloat16) <= tp_.rdma_max_bytes());
+     const bool cursor_seq_ok =
+         is_fitq2_model && env_fitq2_cursor_seq && (start_block >= 0) && (end_block <= n_blocks);
++    bool any_moe_adapter_pf = false;
++    for (const auto& b : weights_.blocks) {
++        if (b.moe.adapter.enabled) { any_moe_adapter_pf = true; break; }
++    }
+     const bool seq_prefill_eligible =
++        !any_moe_adapter_pf &&
+         tp_.active() && tp_.rdma_active() && (rdma_stream_ != nullptr) &&
+         (tp_.world() == 4) && (cfg.dim == 5632) && (cfg.num_residual_streams == 3) &&
+         (scratch_.normed_b_owned != nullptr) &&
+@@ -2962,8 +3039,8 @@ void NemoChonkEngine::forward_trunk_range(
+         launch_sigmoid_bias_topk(
+             scratch_.moe_router_logits, next_moe.router_biases,
+             scratch_.moe_topk_ids_owned, scratch_.moe_topk_weights_owned,
+-            seq_n_owned_padded, cfg.moe_num_experts, cfg.moe_top_k,
+-            cfg.moe_routed_scale, main_stream_, cfg.moe_router_bias_logit);
++            seq_n_owned_padded, cfg.moe_num_experts, cfg.moe_top_k_trunk,
++            cfg.moe_routed_scale_trunk, main_stream_, cfg.moe_router_bias_logit);
+         if (is_fitq2_model && next_moe.routed_down_proj.mode == WeightQuantMode::FITQ2 &&
+             next_moe.routed_down_proj.fitq_optc_shadow == nullptr &&
+             wdq_rdown != nullptr && seq_n_owned_padded >= 256 &&
+@@ -2981,7 +3058,7 @@ void NemoChonkEngine::forward_trunk_range(
+             tp_.rdma_dev(),
+             scratch_.moe_latent_in_owned, scratch_.moe_topk_ids_owned, scratch_.moe_topk_weights_owned,
+             scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
+-            T, cfg.moe_latent_dim, cfg.moe_top_k, rdma_stream_);
++            T, cfg.moe_latent_dim, cfg.moe_top_k_trunk, rdma_stream_);
+         NC_CUDA_CHECK(cudaEventRecord(rdma_done_ev_, rdma_stream_));
+         precomputed_shortcut_block = target_bi;
+     };
+@@ -4718,7 +4795,7 @@ void NemoChonkEngine::forward_trunk_range(
+                 return e ? (std::atoi(e) != 0) : true;
+             }();
+             const bool fuse_wide_shared =
+-                env_fitq2_wide_ffn && (T > 16) && (cfg.dim <= 6144) && ((cfg.dim & 127) == 0) &&
++                env_fitq2_wide_ffn && !blk.moe.adapter.enabled && (T > 16) && (cfg.dim <= 6144) && ((cfg.dim & 127) == 0) &&
+                 (blk.moe.shared_w1.mode == WeightQuantMode::FITQ2 && blk.moe.shared_w2.mode == WeightQuantMode::FITQ2 &&
+                  blk.moe.shared_w1.fitq_rot_out > 1 && blk.moe.shared_w2.fitq_rot_out > 1 &&
+                  (blk.moe.shared_w1.N >> 7) >= ((tp_.world() == 4) ? 14 : 22) && (blk.moe.shared_w2.N >> 7) >= 22);
+@@ -6444,7 +6521,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
+                 blk.moe.shared_w1.mode == WeightQuantMode::FITQ2 && blk.moe.shared_w2.mode == WeightQuantMode::FITQ2 &&
+                 blk.moe.shared_w1.fitq_rot_out > 1 && blk.moe.shared_w2.fitq_rot_out > 1 &&
+                 (blk.moe.shared_w1.N >> 7) >= 14 && (blk.moe.shared_w2.N >> 7) >= 22;
+-            const bool fuse_shared_a8 = use_fuse_ar_a8 && shared_fitq_pair;
++            const bool fuse_shared_a8 = use_fuse_ar_a8 && shared_fitq_pair && !blk.moe.adapter.enabled;
+             RdmaFitqA8Out a8_shared{};
+             if (fuse_shared_a8) {
+                 a8_shared.sign_in      = blk.moe.shared_w1.fitq_sign_in;
+@@ -6510,7 +6587,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
+                 blk.moe.shared_w1.mode == WeightQuantMode::FITQ2 && blk.moe.shared_w2.mode == WeightQuantMode::FITQ2 &&
+                 blk.moe.shared_w1.fitq_rot_out > 1 && blk.moe.shared_w2.fitq_rot_out > 1 &&
+                 (blk.moe.shared_w1.N >> 7) >= 14 && (blk.moe.shared_w2.N >> 7) >= 22;
+-            const bool fuse_shared_a8 = use_fuse_ar_a8 && shared_fitq_pair;
++            const bool fuse_shared_a8 = use_fuse_ar_a8 && shared_fitq_pair && !blk.moe.adapter.enabled;
+             RdmaFitqA8Out a8_shared{};
+             if (fuse_shared_a8) {
+                 a8_shared.sign_in      = blk.moe.shared_w1.fitq_sign_in;
+diff --git a/src/kernels/fitq_kernels.cu b/src/kernels/fitq_kernels.cu
+index d111105..cf5f66b 100644
+--- a/src/kernels/fitq_kernels.cu
++++ b/src/kernels/fitq_kernels.cu
+@@ -6700,15 +6700,15 @@ __global__ void fitq_moe_reduce_og_bf16_kernel(
+     const __nv_bfloat16* __restrict__ o_grouped,
+     const int32_t* __restrict__ tok_to_slot,
+     __nv_bfloat16* __restrict__ out_bf16,
+-    int T, int L)
++    int T, int L, int top_k)
+ {
+     const int tok  = blockIdx.x;
+     const int col4 = (threadIdx.x + blockIdx.y * blockDim.x) << 2;
+     if (tok >= T || col4 >= L) return;
+     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+-    const int32_t* sp = tok_to_slot + static_cast<int64_t>(tok) * 10;
+-    #pragma unroll
+-    for (int k = 0; k < 10; ++k) {
++    const int32_t* sp = tok_to_slot + static_cast<int64_t>(tok) * top_k;
++    #pragma unroll 1
++    for (int k = 0; k < top_k; ++k) {
+         uint2 u = *reinterpret_cast<const uint2*>(o_grouped + static_cast<int64_t>(sp[k]) * L + col4);
+         float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+         float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+@@ -6942,7 +6942,7 @@ __global__ void __launch_bounds__(384, 4) fitq_moe_reduce_og10_bf16_kernel(
+     const int32_t* __restrict__ topk_ids,
+     const uint32_t* __restrict__ w2_sign_out,
+     __nv_bfloat16* __restrict__ out_bf16,
+-    int T, int L)
++    int T, int L, int top_k)
+ {
+     const int tok = blockIdx.x;
+     if (tok >= T) return;
+@@ -6952,11 +6952,11 @@ __global__ void __launch_bounds__(384, 4) fitq_moe_reduce_og10_bf16_kernel(
+     const int lane    = tid & 31;
+     const int n_blks  = L >> 7;
+ 
+-    __shared__ int32_t s_slot[10];
+-    __shared__ int32_t s_eid[10];
+-    if (tid < 10) {
+-        s_slot[tid] = tok_to_slot[static_cast<int64_t>(tok) * 10 + tid];
+-        s_eid[tid]  = topk_ids[static_cast<int64_t>(tok) * 10 + tid];
++    __shared__ int32_t s_slot[16];
++    __shared__ int32_t s_eid[16];
++    if (tid < top_k) {
++        s_slot[tid] = tok_to_slot[static_cast<int64_t>(tok) * top_k + tid];
++        s_eid[tid]  = topk_ids[static_cast<int64_t>(tok) * top_k + tid];
+     }
+     __syncthreads();
+ 
+@@ -6974,20 +6974,14 @@ __global__ void __launch_bounds__(384, 4) fitq_moe_reduce_og10_bf16_kernel(
+ 
+         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+         #pragma unroll 1
+-        for (int k = 0; k < 10; k += 2) {
+-            const uint8_t* sb0 = o_grouped_og10 + static_cast<int64_t>(s_slot[k])     * slot_b;
+-            const uint8_t* sb1 = o_grouped_og10 + static_cast<int64_t>(s_slot[k + 1]) * slot_b;
++        for (int k = 0; k < top_k; ++k) {
++            const uint8_t* sb0 = o_grouped_og10 + static_cast<int64_t>(s_slot[k]) * slot_b;
+ 
+             uint32_t lo0 = ld_cs_u32(reinterpret_cast<const uint32_t*>(sb0 + lo_off));
+             uint8_t  hi0 = ld_cs_u8(sb0 + hi_off);
+             float    sc0 = __uint_as_float(ld_cs_u32(reinterpret_cast<const uint32_t*>(sb0 + sc_off)));
+             uint32_t sw0 = w2_sign_out[static_cast<int64_t>(s_eid[k]) * sign_stride + sign_off];
+ 
+-            uint32_t lo1 = ld_cs_u32(reinterpret_cast<const uint32_t*>(sb1 + lo_off));
+-            uint8_t  hi1 = ld_cs_u8(sb1 + hi_off);
+-            float    sc1 = __uint_as_float(ld_cs_u32(reinterpret_cast<const uint32_t*>(sb1 + sc_off)));
+-            uint32_t sw1 = w2_sign_out[static_cast<int64_t>(s_eid[k + 1]) * sign_stride + sign_off];
+-
+             float v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo0 & 0x3FFu)), 8389120.0f);
+             float v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo0 >> 10) & 0x3FFu)), 8389120.0f);
+             float v2 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo0 >> 20) & 0x3FFu)), 8389120.0f);
+@@ -6998,17 +6992,6 @@ __global__ void __launch_bounds__(384, 4) fitq_moe_reduce_og10_bf16_kernel(
+             s1 = fmaf(v1, sc0, s1);
+             s2 = fmaf(v2, sc0, s2);
+             s3 = fmaf(v3, sc0, s3);
+-
+-            v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo1 & 0x3FFu)), 8389120.0f);
+-            v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 10) & 0x3FFu)), 8389120.0f);
+-            v2 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 20) & 0x3FFu)), 8389120.0f);
+-            v3 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 30) | (static_cast<uint32_t>(hi1) << 2))), 8389120.0f);
+-            wht128_warp_unscaled(v0, v1, v2, v3);
+-            apply_signs4(v0, v1, v2, v3, sw1, bit0);
+-            s0 = fmaf(v0, sc1, s0);
+-            s1 = fmaf(v1, sc1, s1);
+-            s2 = fmaf(v2, sc1, s2);
+-            s3 = fmaf(v3, sc1, s3);
+         }
+ 
+         __nv_bfloat162 r01 = __floats2bfloat162_rn(s0, s1);
+@@ -7029,7 +7012,7 @@ __global__ void __launch_bounds__(1024, 1) fitq_moe_reduce_og10_1warp_persist_ke
+     const int32_t* __restrict__ topk_ids,
+     const uint32_t* __restrict__ w2_sign_out,
+     __nv_bfloat16* __restrict__ out_bf16,
+-    int T, int L)
++    int T, int L, int top_k)
+ {
+     constexpr int WARPS = 32;
+     const int warp_id     = threadIdx.x >> 5;
+@@ -7043,8 +7026,8 @@ __global__ void __launch_bounds__(1024, 1) fitq_moe_reduce_og10_1warp_persist_ke
+     const int stride_tok  = static_cast<int>(gridDim.x) * WARPS;
+ 
+     for (int tok = static_cast<int>(blockIdx.x) * WARPS + warp_id; tok < T; tok += stride_tok) {
+-        int32_t my_slot = (lane < 10) ? tok_to_slot[static_cast<int64_t>(tok) * 10 + lane] : 0;
+-        int32_t my_eid  = (lane < 10) ? topk_ids[static_cast<int64_t>(tok) * 10 + lane] : 0;
++        int32_t my_slot = (lane < top_k) ? tok_to_slot[static_cast<int64_t>(tok) * top_k + lane] : 0;
++        int32_t my_eid  = (lane < top_k) ? topk_ids[static_cast<int64_t>(tok) * top_k + lane] : 0;
+ 
+         for (int blk = 0; blk < n_blks; ++blk) {
+             const size_t lo_off = (static_cast<size_t>(blk) << 7) + (static_cast<size_t>(lane) << 2);
+@@ -7054,24 +7037,16 @@ __global__ void __launch_bounds__(1024, 1) fitq_moe_reduce_og10_1warp_persist_ke
+ 
+             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+             #pragma unroll 1
+-            for (int k = 0; k < 10; k += 2) {
++            for (int k = 0; k < top_k; ++k) {
+                 int32_t sl0 = __shfl_sync(0xFFFFFFFFu, my_slot, k);
+-                int32_t sl1 = __shfl_sync(0xFFFFFFFFu, my_slot, k + 1);
+                 int32_t e0  = __shfl_sync(0xFFFFFFFFu, my_eid,  k);
+-                int32_t e1  = __shfl_sync(0xFFFFFFFFu, my_eid,  k + 1);
+                 const uint8_t* sb0 = o_grouped_og10 + static_cast<int64_t>(sl0) * slot_b;
+-                const uint8_t* sb1 = o_grouped_og10 + static_cast<int64_t>(sl1) * slot_b;
+ 
+                 uint32_t lo0 = ld_cs_u32(reinterpret_cast<const uint32_t*>(sb0 + lo_off));
+                 uint8_t  hi0 = sb0[hi_off];
+                 float    sc0 = *reinterpret_cast<const float*>(sb0 + sc_off);
+                 uint32_t sw0 = w2_sign_out[static_cast<int64_t>(e0) * sign_stride + sign_off];
+ 
+-                uint32_t lo1 = ld_cs_u32(reinterpret_cast<const uint32_t*>(sb1 + lo_off));
+-                uint8_t  hi1 = sb1[hi_off];
+-                float    sc1 = *reinterpret_cast<const float*>(sb1 + sc_off);
+-                uint32_t sw1 = w2_sign_out[static_cast<int64_t>(e1) * sign_stride + sign_off];
+-
+                 float v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo0 & 0x3FFu)), 8389120.0f);
+                 float v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo0 >> 10) & 0x3FFu)), 8389120.0f);
+                 float v2 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo0 >> 20) & 0x3FFu)), 8389120.0f);
+@@ -7082,17 +7057,6 @@ __global__ void __launch_bounds__(1024, 1) fitq_moe_reduce_og10_1warp_persist_ke
+                 s1 = fmaf(v1, sc0, s1);
+                 s2 = fmaf(v2, sc0, s2);
+                 s3 = fmaf(v3, sc0, s3);
+-
+-                v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo1 & 0x3FFu)), 8389120.0f);
+-                v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 10) & 0x3FFu)), 8389120.0f);
+-                v2 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 20) & 0x3FFu)), 8389120.0f);
+-                v3 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 30) | (static_cast<uint32_t>(hi1) << 2))), 8389120.0f);
+-                wht128_warp_unscaled(v0, v1, v2, v3);
+-                apply_signs4(v0, v1, v2, v3, sw1, bit0);
+-                s0 = fmaf(v0, sc1, s0);
+-                s1 = fmaf(v1, sc1, s1);
+-                s2 = fmaf(v2, sc1, s2);
+-                s3 = fmaf(v3, sc1, s3);
+             }
+ 
+             __nv_bfloat162 r01 = __floats2bfloat162_rn(s0, s1);
+@@ -9158,15 +9122,16 @@ void launch_moe_fitq2_reduce_og10(
+ {
+     if (T <= 0) return;
+     const int L = experts.latent_dim;
++    const int top_k = experts.top_k;
+     const uint8_t* og10_buf = static_cast<const uint8_t*>(o_grouped_scratch);
+     if (persist_grid > 0) {
+         const int grid = std::max(1, std::min(persist_grid, (T + 31) / 32));
+         fitq_moe_reduce_og10_1warp_persist_kernel<<<grid, 1024, 0, stream>>>(
+-            og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L);
++            og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L, top_k);
+     } else {
+         const int blk_red = std::min(384, (L >> 7) * 32);
+         fitq_moe_reduce_og10_bf16_kernel<<<T, blk_red, 0, stream>>>(
+-            og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L);
++            og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L, top_k);
+     }
+ }
+ 
+@@ -9192,7 +9157,7 @@ void launch_moe_fitq2_latent(
+     (void)o_grouped_scratch;
+     if (out_deferred_og10 != nullptr) *out_deferred_og10 = false;
+     if (T <= 0) return;
+-    constexpr int TOP_K = 10;
++    const int TOP_K = experts.top_k;
+     const int H = experts.hidden_dim;
+     const int L = experts.latent_dim;
+     const int total_slots = T * TOP_K;
+@@ -9341,7 +9306,7 @@ void launch_moe_fitq2_latent(
+                     }
+                     const int blk_red = std::min(384, (L >> 7) * 32);
+                     fitq_moe_reduce_og10_bf16_kernel<<<T, blk_red, 0, stream>>>(
+-                        og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L);
++                        og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L, TOP_K);
+                     return;
+                 }
+                 if (m64) {
+@@ -9369,7 +9334,7 @@ void launch_moe_fitq2_latent(
+                 const int blk_t = std::min(512, n_vec);
+                 dim3 g_red(T, (n_vec + blk_t - 1) / blk_t);
+                 fitq_moe_reduce_og_bf16_kernel<<<g_red, blk_t, 0, stream>>>(
+-                    o_grouped_scratch, tok_to_slot, out_latent, T, L);
++                    o_grouped_scratch, tok_to_slot, out_latent, T, L, TOP_K);
+                 return;
+             } else {
+                 NC_CUDA_CHECK(cudaMemsetAsync(out_accum_f32, 0, static_cast<size_t>(T) * L * sizeof(float), stream));
+diff --git a/src/kernels/wide_residual.cu b/src/kernels/wide_residual.cu
+index fd481b2..2064fe5 100644
+--- a/src/kernels/wide_residual.cu
++++ b/src/kernels/wide_residual.cu
+@@ -473,6 +473,18 @@ __device__ __forceinline__ size_t wr_mxfp8_lt_offset(int r, int g, int K) {
+     return 512ULL * tile + 16ULL * (r & 31) + 4ULL * ((r >> 5) & 3) + (g & 3);
+ }
+ 
++__global__ void silu_bf16_kernel(
++    const __nv_bfloat16* __restrict__ x,
++    __nv_bfloat16* __restrict__ out,
++    int64_t numel)
++{
++    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (idx >= numel) return;
++    float v = __bfloat162float(x[idx]);
++    float s = v / (1.0f + expf(-v));
++    out[idx] = __float2bfloat16(s);
++}
++
+ __global__ void clamped_relu2_kernel(
+     const __nv_bfloat16* __restrict__ x,
+     __nv_bfloat16* __restrict__ out,
+@@ -871,6 +883,18 @@ void launch_clamped_relu2(
+         x, out, numel, clamp_scale, 1.0f / clamp_scale);
+ }
+ 
++void launch_silu(
++    const __nv_bfloat16* x,
++    __nv_bfloat16* out,
++    int64_t numel,
++    cudaStream_t stream)
++{
++    if (numel <= 0) return;
++    int threads = 256;
++    int blocks = static_cast<int>((numel + threads - 1) / threads);
++    silu_bf16_kernel<<<blocks, threads, 0, stream>>>(x, out, numel);
++}
++
+ void launch_clamped_relu2_to_mxfp8_lt(
+     const __nv_bfloat16* x,
+     uint8_t* dst_fp8,
+diff --git a/src/main.cpp b/src/main.cpp
+index f496edf..a38d06b 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -634,6 +634,7 @@ int main(int argc, char** argv) {
+     if (const char* e = std::getenv("NC_TP_RANK"))        rt.tp_rank        = std::atoi(e);
+     if (const char* e = std::getenv("NC_TP_MASTER"))      rt.tp_master      = e;
+     if (const char* e = std::getenv("NC_TP_MASTER_PORT")) rt.tp_master_port = std::atoi(e);
++    if (const char* e = std::getenv("NC_ADAPTER_PATH"))   rt.adapter_path   = e;
+ 
+     for (int i = 1; i < argc; ++i) {
+         std::string a = argv[i];
+@@ -647,6 +648,7 @@ int main(int argc, char** argv) {
+         else if (a == "--master")         rt.tp_master = next_arg();
+         else if (a == "--master-port")    rt.tp_master_port = std::stoi(next_arg());
+         else if (a == "--pca-sidecar")    rt.pca_sidecar_path = next_arg();
++        else if (a == "--adapter")        rt.adapter_path = next_arg();
+         else if (a == "--gdp-quant")      rt.gdp_quant = parse_quant(next_arg());
+         else if (a == "--lm-head-quant")  rt.lm_head_quant = parse_quant(next_arg());
+         else if (a == "--trunk-quant")    rt.trunk_quant = parse_quant(next_arg());
+diff --git a/src/weight_loader.cpp b/src/weight_loader.cpp
+index 4abd254..3737912 100644
+--- a/src/weight_loader.cpp
++++ b/src/weight_loader.cpp
+@@ -227,14 +227,34 @@ bool load_config_json_fallback(const std::string& model_dir, ModelConfig& cfg) {
+     } else {
+         cfg.profile = ModelProfile::GENERIC;
+     }
++    cfg.moe_top_k_trunk = cfg.moe_top_k;
++    cfg.moe_routed_scale_trunk = cfg.moe_routed_scale;
++    if (const char* e = std::getenv("NC_TRUNK_TOP_K")) {
++        int k = std::atoi(e);
++        if (k < 1 || k > cfg.moe_top_k) {
++            std::fprintf(stderr, "[loader] Invalid NC_TRUNK_TOP_K=%d (must be 1..%d)\n", k, cfg.moe_top_k);
++            return false;
++        }
++        cfg.moe_top_k_trunk = k;
++    }
++    if (const char* e = std::getenv("NC_ROUTED_SCALE")) {
++        float sc = std::strtof(e, nullptr);
++        if (!(sc > 0.0f)) {
++            std::fprintf(stderr, "[loader] Invalid NC_ROUTED_SCALE=%s\n", e);
++            return false;
++        }
++        cfg.moe_routed_scale_trunk = sc;
++    }
+     std::printf("[loader] Parsed config.json [%s]: dim=%d, blocks=%d (%d GDP + %d SMQA, %d MoE + %d Dense), "
+-                "attn_heads=%d, dsa_heads=%d, gdp_heads=%d, moe=(E=%d, L=%d, H=%d, bias=%s), gdp_decay_lb=%.1f\n",
++                "attn_heads=%d, dsa_heads=%d, gdp_heads=%d, moe=(E=%d, L=%d, H=%d, bias=%s, k_trunk=%d, k_mtp=%d, scale_trunk=%.4f, scale_mtp=%.4f), gdp_decay_lb=%.1f\n",
+                 cfg.profile_name(),
+                 cfg.dim, cfg.n_blocks, cfg.n_gdp_layers(), cfg.n_smqa_layers(),
+                 cfg.n_moe_layers(), cfg.n_dense_layers(),
+                 cfg.attn_n_heads, cfg.dsa_n_heads, cfg.gdp_n_v_heads,
+                 cfg.moe_num_experts, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim,
+                 cfg.moe_router_bias_logit ? "logit" : "score",
++                cfg.moe_top_k_trunk, cfg.moe_top_k,
++                cfg.moe_routed_scale_trunk, cfg.moe_routed_scale,
+                 cfg.gdp_decay_lower_bound);
+     return true;
+ }
+@@ -312,14 +332,34 @@ bool load_params_json(const std::string& model_dir, ModelConfig& cfg) {
+     } else {
+         cfg.profile = ModelProfile::GENERIC;
+     }
++    cfg.moe_top_k_trunk = cfg.moe_top_k;
++    cfg.moe_routed_scale_trunk = cfg.moe_routed_scale;
++    if (const char* e = std::getenv("NC_TRUNK_TOP_K")) {
++        int k = std::atoi(e);
++        if (k < 1 || k > cfg.moe_top_k) {
++            std::fprintf(stderr, "[loader] Invalid NC_TRUNK_TOP_K=%d (must be 1..%d)\n", k, cfg.moe_top_k);
++            return false;
++        }
++        cfg.moe_top_k_trunk = k;
++    }
++    if (const char* e = std::getenv("NC_ROUTED_SCALE")) {
++        float sc = std::strtof(e, nullptr);
++        if (!(sc > 0.0f)) {
++            std::fprintf(stderr, "[loader] Invalid NC_ROUTED_SCALE=%s\n", e);
++            return false;
++        }
++        cfg.moe_routed_scale_trunk = sc;
++    }
+     std::printf("[loader] Parsed params.json [%s]: dim=%d, blocks=%d (%d GDP + %d SMQA, %d MoE + %d Dense), "
+-                "attn_heads=%d, dsa_heads=%d, gdp_heads=%d, moe=(E=%d, L=%d, H=%d, bias=%s), gdp_decay_lb=%.1f\n",
++                "attn_heads=%d, dsa_heads=%d, gdp_heads=%d, moe=(E=%d, L=%d, H=%d, bias=%s, k_trunk=%d, k_mtp=%d, scale_trunk=%.4f, scale_mtp=%.4f), gdp_decay_lb=%.1f\n",
+                 cfg.profile_name(),
+                 cfg.dim, cfg.n_blocks, cfg.n_gdp_layers(), cfg.n_smqa_layers(),
+                 cfg.n_moe_layers(), cfg.n_dense_layers(),
+                 cfg.attn_n_heads, cfg.dsa_n_heads, cfg.gdp_n_v_heads,
+                 cfg.moe_num_experts, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim,
+                 cfg.moe_router_bias_logit ? "logit" : "score",
++                cfg.moe_top_k_trunk, cfg.moe_top_k,
++                cfg.moe_routed_scale_trunk, cfg.moe_routed_scale,
+                 cfg.gdp_decay_lower_bound);
+     return true;
+ }
+@@ -344,6 +384,10 @@ class SafetensorsArchive {
+ public:
+     ~SafetensorsArchive() { close_all(false); }
+ 
++    bool open_file(const std::string& fpath) {
++        return open_files({fpath});
++    }
++
+     bool open_dir(const std::string& dir) {
+         std::vector<std::string> files;
+         DIR* dp = opendir(dir.c_str());
+@@ -363,7 +407,10 @@ public:
+             std::fprintf(stderr, "[loader] No .safetensors files found in %s\n", dir.c_str());
+             return false;
+         }
++        return open_files(files);
++    }
+ 
++    bool open_files(const std::vector<std::string>& files) {
+         for (const auto& fpath : files) {
+             int fd = open(fpath.c_str(), O_RDONLY);
+             if (fd < 0) {
+@@ -1133,6 +1180,8 @@ bool load_moe_layer_fitq2(
+     const int SH_local = cfg.local_moe_shared_hidden(tp);
+     const std::string ls = "L" + std::to_string(layer_id);
+ 
++    moe.is_mtp = false;
++    moe.experts.top_k = cfg.moe_top_k_trunk;
+     if (has_wide_shortcut) {
+         moe.shortcut_read_logit = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".shortcut_moe_reader.read_logit", stream);
+     }
+@@ -1343,6 +1392,8 @@ bool load_moe_layer(
+     const int H_local  = cfg.local_moe_expert_hidden(tp);
+     const int SH_local = cfg.local_moe_shared_hidden(tp);
+ 
++    moe.is_mtp = !has_wide_shortcut;
++    moe.experts.top_k = moe.is_mtp ? cfg.moe_top_k : cfg.moe_top_k_trunk;
+     if (has_wide_shortcut) {
+         moe.shortcut_read_logit = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".shortcut_moe_reader.read_logit", stream);
+     }
+@@ -2154,6 +2205,130 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
+         }
+     }
+ 
++    // 7. Optional Plug-In BF16 K=5 MoE Adapter (.safetensors, trunk MoE layers only; MTP stays untouched!)
++    {
++        std::string apath = rt.adapter_path;
++        if (apath.empty()) {
++            if (const char* e = std::getenv("NC_ADAPTER_PATH")) apath = e;
++        }
++        if (!apath.empty()) {
++            SafetensorsArchive ad_arc;
++            if (!ad_arc.open_file(apath)) {
++                std::fprintf(stderr, "[loader] Fatal: failed to open K=5 adapter %s\n", apath.c_str());
++                cleanup_staging();
++                return false;
++            }
++            // Detect optional se_act metadata from safetensors JSON header (backwards-compatible with R1/R2 clamped_relu2)
++            bool adapter_use_silu = false;
++            {
++                std::FILE* fp = std::fopen(apath.c_str(), "rb");
++                if (fp != nullptr) {
++                    uint64_t hlen = 0;
++                    if (std::fread(&hlen, sizeof(uint64_t), 1, fp) == 1 && hlen > 0 && hlen < (16ULL << 20)) {
++                        std::string hdr(static_cast<size_t>(hlen), '\0');
++                        if (std::fread(&hdr[0], 1, static_cast<size_t>(hlen), fp) == static_cast<size_t>(hlen)) {
++                            if (hdr.find("\"se_act\":\"silu\"") != std::string::npos ||
++                                hdr.find("\"se_act\": \"silu\"") != std::string::npos) {
++                                adapter_use_silu = true;
++                            }
++                        }
++                    }
++                    std::fclose(fp);
++                }
++            }
++            const int L = cfg.moe_latent_dim;
++            const size_t bytes_before = w.total_gpu_bytes;
++            int loaded_moe = 0;
++            int r_se_full = 0, r_lat_full = 0;
++            for (size_t bi = 0; bi < w.block_specs.size(); ++bi) {
++                const auto& spec = w.block_specs[bi];
++                if (spec.ffn != FfnType::MOE) continue;
++                auto& blk = w.blocks[bi];
++                if (blk.moe.is_mtp) continue;
++
++                int ffn_lid = spec.ffn_sublayer_idx;
++                std::string fpfx = "layers." + std::to_string(ffn_lid);
++                if (!arc.find(fpfx + ".ffn_norm.weight")) {
++                    ffn_lid = spec.mixer_sublayer_idx;
++                    fpfx = "layers." + std::to_string(ffn_lid);
++                }
++                const std::string apfx = fpfx + ".adapter.";
++                const TensorView* tv_rn  = ad_arc.find(apfx + "routed_norm");
++                const TensorView* tv_se1 = ad_arc.find(apfx + "se_w1");
++                const TensorView* tv_se2 = ad_arc.find(apfx + "se_w2");
++                const TensorView* tv_da  = ad_arc.find(apfx + "down_A");
++                const TensorView* tv_db  = ad_arc.find(apfx + "down_B");
++                const TensorView* tv_ua  = ad_arc.find(apfx + "up_A");
++                const TensorView* tv_ub  = ad_arc.find(apfx + "up_B");
++                if (!tv_rn || !tv_se1 || !tv_se2 || !tv_da || !tv_db || !tv_ua || !tv_ub) {
++                    std::fprintf(stderr, "[loader] Fatal: missing adapter tensors for %s in %s\n", apfx.c_str(), apath.c_str());
++                    cleanup_staging();
++                    return false;
++                }
++                const int r_se  = static_cast<int>(tv_se1->shape[0]);
++                const int r_lat = static_cast<int>(tv_da->shape[0]);
++                if ((r_se % tp != 0) || (L % tp != 0) || (D % tp != 0) || (r_se / tp > 512) || (r_lat > 256)) {
++                    std::fprintf(stderr, "[loader] Fatal: unsupported adapter dims r_se=%d r_lat=%d tp=%d\n", r_se, r_lat, tp);
++                    cleanup_staging();
++                    return false;
++                }
++                const int r_se_loc = r_se / tp;
++                const int L_loc    = L / tp;
++                const int D_loc    = D / tp;
++
++                // Overwrite routed_norm [L] BF16 in-place (replicated on all ranks, 0 ms serve overhead!)
++                NC_CUDA_CHECK(cudaMemcpyAsync(
++                    blk.moe.routed_norm, ad_arc.ptr(*tv_rn),
++                    static_cast<size_t>(L) * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
++
++                auto& ad = blk.moe.adapter;
++                bool ok = true;
++                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "se_w1", "", rank * r_se_loc, r_se_loc, 0, D}},
++                                              r_se_loc, D, WeightQuantMode::BF16, ad.se_w1_local, staging_bf16, staging_qscale, stream);
++                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "se_w2", "", 0, D, rank * r_se_loc, r_se_loc}},
++                                              D, r_se_loc, WeightQuantMode::BF16, ad.se_w2_local, staging_bf16, staging_qscale, stream);
++                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "down_A", "", 0, r_lat, 0, D}},
++                                              r_lat, D, WeightQuantMode::BF16, ad.down_A, staging_bf16, staging_qscale, stream);
++                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "down_B", "", 0, L, 0, r_lat}},
++                                              L, r_lat, WeightQuantMode::BF16, ad.down_B, staging_bf16, staging_qscale, stream);
++                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "up_A", "", 0, r_lat, 0, L}},
++                                              r_lat, L, WeightQuantMode::BF16, ad.up_A, staging_bf16, staging_qscale, stream);
++                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "up_B", "", 0, D, 0, r_lat}},
++                                              D, r_lat, WeightQuantMode::BF16, ad.up_B, staging_bf16, staging_qscale, stream);
++                if (!ok) {
++                    std::fprintf(stderr, "[loader] Fatal: failed uploading adapter matrices for %s\n", apfx.c_str());
++                    cleanup_staging();
++                    return false;
++                }
++                ad.down_B_local      = ad.down_B;
++                ad.down_B_local.N    = L_loc;
++                ad.down_B_local.data = static_cast<__nv_bfloat16*>(ad.down_B.data) + static_cast<size_t>(rank) * L_loc * r_lat;
++                ad.up_B_local        = ad.up_B;
++                ad.up_B_local.N      = D_loc;
++                ad.up_B_local.data   = static_cast<__nv_bfloat16*>(ad.up_B.data) + static_cast<size_t>(rank) * D_loc * r_lat;
++                ad.r_se_local        = r_se_loc;
++                ad.r_lat             = r_lat;
++                ad.use_silu          = adapter_use_silu;
++                ad.enabled           = true;
++                r_se_full            = r_se;
++                r_lat_full           = r_lat;
++                loaded_moe++;
++            }
++            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
++            ad_arc.close_all(rt.evict_page_cache);
++            if (loaded_moe == 0) {
++                std::fprintf(stderr, "[loader] Fatal: loaded 0 MoE layers from adapter %s\n", apath.c_str());
++                cleanup_staging();
++                return false;
++            }
++            std::printf("[loader] Rank %d/%d loaded K=5 adapter %s: %d MoE layers (r_se=%d, r_se_local=%d, r_lat=%d, act=%s, +%.1f MiB GPU)\n",
++                        rank, tp, apath.c_str(), loaded_moe, r_se_full, r_se_full / tp, r_lat_full,
++                        adapter_use_silu ? "silu" : "clamped_relu2",
++                        (w.total_gpu_bytes - bytes_before) / (1024.0 * 1024.0));
++            std::fflush(stdout);
++        }
++    }
++
+     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+     cleanup_staging();
+     arc.close_all(rt.evict_page_cache);
