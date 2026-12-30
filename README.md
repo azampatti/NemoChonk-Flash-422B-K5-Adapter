@@ -2,7 +2,7 @@
 
 Plug-in BF16 MoE healing adapter (`293 MB`, `+193.5 MiB` VRAM/rank at TP=2) for running `Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw` at **`K=5` trunk routing** (half of default `K=10`; the MTP speculative drafter stays at `K=10`) with **zero modification to base weights**.
 
-Trained via 6.0M-token pure top-128 Lumped-Tail KL self-distillation from the uncut `K=10` teacher (`val_kl` dropped `0.05609 -> 0.03262`, `-41.8%`, `95.94%` top-1 agreement; `9,216 / 9,216` live SiLU neurons).
+Trained via 6.0M-token pure top-128 Lumped-Tail KL self-distillation from the uncut `K=10` teacher.
 
 - **Weights (Hugging Face):** https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter
 - **Patch & Guide (GitHub):** https://github.com/azampatti/NemoChonk-Flash-422B-K5-Adapter
